@@ -1,0 +1,459 @@
+---
+title: "P8105 Homework 6"
+author: "Zhihan(Leila)"
+date: "2026-12-01"
+output:  github_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Problem 1
+
+### Load the homicide data
+
+```{r load-homicides}
+library(tidyverse)
+
+homicide_raw <- read_csv(
+  "data/homicide-data.csv",
+  na = c("", "NA", "Unknown"),
+  show_col_types = FALSE
+)
+
+homicide_raw |>
+  count(disposition)
+```
+
+### Clean the data
+
+I define a homicide as solved if it was closed by arrest. The analysis
+includes Black and White victims with recorded age and sex in the eligible
+cities.
+
+```{r clean-homicides}
+excluded_cities <- c(
+  "Dallas, TX", "Phoenix, AZ", "Kansas City, MO", "Tulsa, AL"
+)
+
+homicides <-
+  homicide_raw |>
+  mutate(
+    city_state = str_c(city, state, sep = ", "),
+    solved = as.integer(disposition == "Closed by arrest"),
+    victim_age = as.numeric(victim_age)
+  ) |>
+  filter(
+    !city_state %in% excluded_cities,
+    victim_race %in% c("Black", "White"),
+    victim_sex %in% c("Female", "Male")
+  ) |>
+  mutate(
+    victim_sex = factor(victim_sex, levels = c("Female", "Male")),
+    victim_race = factor(victim_race)
+  ) |>
+  drop_na(solved, victim_age)
+```
+
+### Baltimore logistic regression
+
+```{r baltimore-model}
+baltimore_model <- glm(
+  solved ~ victim_age + victim_sex + victim_race,
+  data = filter(homicides, city_state == "Baltimore, MD"),
+  family = binomial()
+)
+
+extract_male_or <- function(model) {
+  broom::tidy(model, conf.int = TRUE, exponentiate = TRUE) |>
+    filter(term == "victim_sexMale") |>
+    select(estimate, conf.low, conf.high)
+}
+
+baltimore_or <- extract_male_or(baltimore_model)
+
+baltimore_or |>
+  knitr::kable(
+    digits = 3,
+    col.names = c("Adjusted OR", "95% CI lower", "95% CI upper")
+  )
+```
+
+In Baltimore, the adjusted odds ratio for solving a homicide comparing male
+with female victims was `r sprintf("%.3f", baltimore_or$estimate)` (95% CI
+`r sprintf("%.3f", baltimore_or$conf.low)` to
+`r sprintf("%.3f", baltimore_or$conf.high)`). Holding victim age and race fixed,
+the estimated odds of resolution were
+`r round(100 * (1 - baltimore_or$estimate))`% lower for male victims.
+
+### City-specific logistic regressions
+
+```{r city-models}
+city_or <-
+  homicides |>
+  nest(.by = city_state) |>
+  mutate(
+    model = map(
+      data,
+      \(city_data) glm(
+        solved ~ victim_age + victim_sex + victim_race,
+        data = city_data,
+        family = binomial()
+      )
+    ),
+    result = map(model, extract_male_or)
+  ) |>
+  select(city_state, result) |>
+  unnest(result) |>
+  arrange(estimate)
+```
+
+```{r city-or-plot, fig.width=8, fig.height=14}
+city_or |>
+  mutate(city_state = fct_reorder(city_state, estimate)) |>
+  ggplot(aes(x = estimate, y = city_state)) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray50") +
+  geom_errorbar(
+    aes(xmin = conf.low, xmax = conf.high),
+    orientation = "y",
+    width = 0.2,
+    color = "steelblue4"
+  ) +
+  geom_point(size = 1.8, color = "steelblue4") +
+  scale_x_log10() +
+  labs(
+    title = "Adjusted odds of homicide resolution by city",
+    subtitle = "Male versus female victims, adjusted for age and race",
+    x = "Adjusted odds ratio (log scale) with 95% CI",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.y = element_text(size = 9),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+Across cities, `r sum(city_or$estimate < 1)` of `r nrow(city_or)` had estimated
+odds ratios below 1, indicating lower estimated odds of resolution for male
+victims after adjustment for age and race. The 95% confidence intervals
+included 1 in
+`r sum(city_or$conf.low <= 1 & city_or$conf.high >= 1)` cities. Interval widths
+varied across cities, indicating differences in the precision of the estimates.
+
+
+## Problem 2
+
+### Prepare the Central Park weather data
+
+I use Central Park observations with complete data on maximum temperature,
+minimum temperature, and precipitation. I fit a linear regression with
+`tmax` as the response and `tmin` and `prcp` as predictors.
+
+```{r prepare-weather}
+library(tidyverse)
+library(p8105.datasets)
+
+data("weather_df")
+
+central_park <-
+  weather_df |>
+  filter(name == "CentralPark_NY") |>
+  select(tmax, tmin, prcp) |>
+  drop_na()
+
+nrow(central_park)
+```
+
+### Draw 5,000 bootstrap samples
+
+Each bootstrap sample contains the same number of rows as the Central Park
+analysis dataset, sampled with replacement.
+
+```{r bootstrap-weather}
+set.seed(8105)
+
+bootstrap_once <- function(weather_data) {
+  sample_rows <- sample.int(
+    n = nrow(weather_data),
+    size = nrow(weather_data),
+    replace = TRUE
+  )
+  bootstrap_sample <- weather_data[sample_rows, ]
+
+  weather_model <- lm(tmax ~ tmin + prcp, data = bootstrap_sample)
+  coefficients <- coef(weather_model)
+
+  c(
+    r_squared = summary(weather_model)$r.squared,
+    coefficient_ratio = coefficients[["tmin"]] / coefficients[["prcp"]]
+  )
+}
+
+bootstrap_estimates <- tibble(
+  r_squared = numeric(5000),
+  coefficient_ratio = numeric(5000)
+)
+
+for (iteration in seq_len(nrow(bootstrap_estimates))) {
+  bootstrap_estimates[iteration, ] <- as.list(bootstrap_once(central_park))
+
+  if (interactive() && iteration %% 1000 == 0) {
+    message("Completed ", iteration, " of 5000 bootstrap samples")
+  }
+}
+
+dim(bootstrap_estimates)
+```
+
+### Plot the bootstrap distributions
+
+```{r weather-coefficient-ratio, fig.width=8, fig.height=4}
+bootstrap_estimates |>
+  ggplot(aes(x = coefficient_ratio)) +
+  geom_histogram(bins = 50, fill = "steelblue4", color = "white") +
+  scale_x_continuous(
+  trans = scales::pseudo_log_trans(sigma = 100),
+  breaks = c(-10000, -1000, 0, 1000, 10000),
+  labels = scales::label_comma()
+) +
+  
+  labs(
+    title = "Bootstrap distribution of the coefficient ratio",
+    x = "tmin coefficient / prcp coefficient (pseudo-log scale)",
+    y = "Bootstrap samples"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+### Calculate 95% bootstrap percentile intervals
+
+```{r weather-bootstrap-intervals}
+bootstrap_intervals <-
+  bootstrap_estimates |>
+  pivot_longer(
+    everything(),
+    names_to = "statistic",
+    values_to = "estimate"
+  ) |>
+  group_by(statistic) |>
+  summarize(
+    median = median(estimate),
+    lower = quantile(estimate, 0.025),
+    upper = quantile(estimate, 0.975),
+    .groups = "drop"
+  )
+
+bootstrap_intervals |>
+  mutate(
+    statistic = recode(
+      statistic,
+      r_squared = "R-squared",
+      coefficient_ratio = "tmin coefficient / prcp coefficient"
+    )
+  ) |>
+  knitr::kable(
+    digits = 4,
+    col.names = c("Statistic", "Bootstrap median", "2.5th percentile",
+                  "97.5th percentile")
+  )
+
+r_squared_interval <- filter(bootstrap_intervals, statistic == "r_squared")
+ratio_interval <- filter(bootstrap_intervals, statistic == "coefficient_ratio")
+```
+
+The bootstrap \(R^2\) estimates were tightly concentrated around a median of 0.9130. The 95% bootstrap percentile confidence interval was (0.8943, 0.9279), with the lower endpoint slightly farther from the median than the upper endpoint.
+
+Most bootstrap estimates of the ratio of the tmin coefficient to the prcp coefficient were negative, with a smaller cluster of positive estimates. The median was −515.60, and the 95% bootstrap percentile confidence interval was (−5095.36, 4483.36). The ratio can become very large in magnitude when the estimated prcp coefficient is close to zero, and its sign can flip when that coefficient changes sign.
+
+
+## Problem 3
+
+### Load and clean the birthweight data
+
+I recoded infant sex, parental race, and malformation status as factors.
+I checked each variable for missing values and used a common complete-case
+dataset for all three models so that their prediction errors could be
+compared on the same observations.
+
+```{r clean-birthweight}
+library(tidyverse)
+library(modelr)
+
+birthweight <-
+  read_csv("data/birthweight.csv", show_col_types = FALSE) |>
+  mutate(
+    babysex = factor(
+      babysex,
+      levels = c(1, 2),
+      labels = c("Male", "Female")
+    ),
+    frace = factor(
+      frace,
+      levels = c(1, 2, 3, 4, 8, 9),
+      labels = c("White", "Black", "Asian", "Puerto Rican", "Other", "Unknown")
+    ),
+    mrace = factor(
+      mrace,
+      levels = c(1, 2, 3, 4, 8),
+      labels = c("White", "Black", "Asian", "Puerto Rican", "Other")
+    ),
+    malform = factor(
+      malform,
+      levels = c(0, 1),
+      labels = c("Absent", "Present")
+    )
+  )
+
+missing_by_variable <-
+  birthweight |>
+  summarize(across(everything(), \(column) sum(is.na(column)))) |>
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "missing_count"
+  )
+
+knitr::kable(
+  missing_by_variable,
+  col.names = c("Variable", "Missing values")
+)
+
+birthweight_analysis <-
+  birthweight |>
+  select(bwt, bhead, blength, gaweeks, babysex, smoken, wtgain) |>
+  drop_na()
+```
+
+The analysis included `r nrow(birthweight_analysis)` of
+`r nrow(birthweight)` records.
+
+### Proposed regression model
+
+I selected predictors based on their expected relationships with birthweight.
+Head circumference and length measure infant size at birth. Gestational age
+captures the time available for fetal growth, and infant sex allows for
+differences in average birthweight. I also included maternal smoking and
+pregnancy weight gain because both may be associated with fetal growth.
+The proposed linear regression includes main effects for all six predictors.
+
+```{r fit-birthweight-model}
+proposed_formula <-
+  bwt ~ bhead + blength + gaweeks + babysex + smoken + wtgain
+
+birthweight_model <- lm(proposed_formula, data = birthweight_analysis)
+
+birthweight_model |>
+  broom::tidy() |>
+  knitr::kable(digits = 3)
+```
+
+### Residuals versus fitted values
+
+```{r birthweight-residuals, fig.width=7, fig.height=4.5}
+birthweight_analysis |>
+  add_predictions(birthweight_model) |>
+  add_residuals(birthweight_model) |>
+  ggplot(aes(x = pred, y = resid)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray40") +
+  geom_point(alpha = 0.2, size = 1, color = "steelblue4") +
+  geom_smooth(
+    method = "loess",
+    formula = y ~ x,
+    se = FALSE,
+    color = "firebrick3",
+    linewidth = 0.8
+  ) +
+  labs(
+    title = "Residuals versus fitted birthweight",
+    x = "Fitted birthweight (g)",
+    y = "Observed minus fitted birthweight (g)"
+  ) +
+  theme_minimal(base_size = 12)
+```
+The residual smoother stayed close to zero where most fitted birthweights were concentrated, roughly between 2,000 and 4,000 g. At the lowest fitted values, the smoother was above zero, suggesting that the model tended to underpredict birthweight in that range. Few observations had very low fitted values, so this pattern should be interpreted cautiously.
+### Compare prediction accuracy
+
+I compared the proposed model with a main-effects model using length
+and gestational age, and with a model including head circumference,
+length, sex, and all their interactions. I used 100 Monte Carlo
+cross-validation splits, with approximately 80% of observations for
+training and 20% for testing. Within each split, all three models used
+the same training and test observations. Lower test RMSE indicates
+better prediction.
+
+```{r birthweight-cross-validation}
+set.seed(8105)
+
+fit_and_score <- function(model_formula, training_data, test_data) {
+  fitted_model <- lm(model_formula, data = as_tibble(training_data))
+  modelr::rmse(fitted_model, data = as_tibble(test_data))
+}
+
+birthweight_cv <-
+  birthweight_analysis |>
+  crossv_mc(n = 100, test = 0.20) |>
+  mutate(
+    Proposed = map2_dbl(
+      train,
+      test,
+      \(training, testing) fit_and_score(proposed_formula, training, testing)
+    ),
+    `Length + gestational age` = map2_dbl(
+      train,
+      test,
+      \(training, testing) fit_and_score(
+        bwt ~ blength + gaweeks, training, testing
+      )
+    ),
+    `Head size, length, and sex interactions` = map2_dbl(
+      train,
+      test,
+      \(training, testing) fit_and_score(
+        bwt ~ bhead * blength * babysex, training, testing
+      )
+    )
+  ) |>
+  select(.id, Proposed, `Length + gestational age`,
+         `Head size, length, and sex interactions`) |>
+  pivot_longer(-.id, names_to = "model", values_to = "rmse")
+
+cv_summary <-
+  birthweight_cv |>
+  group_by(model) |>
+  summarize(
+    mean_rmse = mean(rmse),
+    sd_rmse = sd(rmse),
+    .groups = "drop"
+  ) |>
+  arrange(mean_rmse)
+
+cv_summary |>
+  knitr::kable(
+    digits = 1,
+    col.names = c("Model", "Mean test RMSE (g)", "SD of test RMSE (g)")
+  )
+```
+
+```{r birthweight-cv-plot, fig.width=8, fig.height=4}
+birthweight_cv |>
+  mutate(model = fct_reorder(model, rmse, .fun = mean, .desc = TRUE)) |>
+  ggplot(aes(x = rmse, y = model)) +
+  geom_boxplot(fill = "lightblue", color = "steelblue4", width = 0.5) +
+  labs(
+    title = "Birthweight prediction error across 100 splits",
+    x = "Test RMSE (g)",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+The **`r cv_summary$model[1]`** model had the lowest mean test RMSE
+(`r sprintf("%.1f", cv_summary$mean_rmse[1])` g), followed by
+**`r cv_summary$model[2]`** (`r sprintf("%.1f", cv_summary$mean_rmse[2])` g)
+and **`r cv_summary$model[3]`** (`r sprintf("%.1f", cv_summary$mean_rmse[3])` g).
+The difference between the two lowest mean test RMSEs was
+`r sprintf("%.1f", diff(cv_summary$mean_rmse[1:2]))` g.
+The proposed model had a slightly lower median test RMSE than the interaction model, although their distributions overlapped substantially across the 100 splits. The length-and-gestational-age model had a noticeably higher test RMSE than both models.

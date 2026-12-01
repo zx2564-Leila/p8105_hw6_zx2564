@@ -207,7 +207,18 @@ for (iteration in seq_len(nrow(bootstrap_estimates))) {
 
 dim(bootstrap_estimates)
 ```
-
+```{r weather-r-squared, fig.width=7, fig.height=4}
+bootstrap_estimates |>
+  ggplot(aes(x = r_squared)) +
+  geom_histogram(bins = 35, fill = "steelblue4", color = "white") +
+  labs(
+    title = "Bootstrap distribution of R-squared",
+    x = expression(R^2),
+    y = "Bootstrap samples"
+  ) +
+  theme_minimal(base_size = 12)
+```
+The bootstrap distribution of \(R^2\) was unimodal and slightly left-skewed, with a median of 0.9130 and a 95% percentile confidence interval of (0.8943, 0.9279).
 ### Plot the bootstrap distributions
 
 ```{r weather-coefficient-ratio, fig.width=8, fig.height=4}
